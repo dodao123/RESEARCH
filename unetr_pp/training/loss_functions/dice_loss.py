@@ -21,6 +21,7 @@ from unetr_pp.utilities.tensor_utilities import sum_tensor
 from torch import nn
 import numpy as np
 
+from unetr_pp.training.loss_functions.boundary_loss import SimpleBoundaryLoss
 
 class GDL(nn.Module):
     def __init__(self, apply_nonlin=None, batch_dice=False, do_bg=True, smooth=1.,
@@ -359,6 +360,20 @@ class DC_and_CE_loss(nn.Module):
         else:
             raise NotImplementedError("nah son") # reserved for other stuff (later)
         return result
+
+
+class DC_CE_Boundary_loss(DC_and_CE_loss):
+    def __init__(self, soft_dice_kwargs, ce_kwargs, aggregate="sum", square_dice=False, weight_ce=1, weight_dice=1,
+                 weight_boundary=1, log_dice=False, ignore_label=None):
+        super(DC_CE_Boundary_loss, self).__init__(soft_dice_kwargs, ce_kwargs, aggregate=aggregate, square_dice=square_dice, weight_ce=weight_ce, weight_dice=weight_dice, log_dice=log_dice, ignore_label=ignore_label)
+        self.weight_boundary = weight_boundary
+        # Notice we inject softmax_helper so boundary is calculated after activation
+        self.bound_loss = SimpleBoundaryLoss(apply_nonlin=softmax_helper)
+
+    def forward(self, net_output, target):
+        loss_dc_ce = super().forward(net_output, target)
+        loss_bound = self.bound_loss(net_output, target) * self.weight_boundary
+        return loss_dc_ce + loss_bound
 
 
 class DC_and_BCE_loss(nn.Module):

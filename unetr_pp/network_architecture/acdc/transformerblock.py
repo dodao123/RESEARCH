@@ -9,46 +9,87 @@ Modified from the original UNETR++ architecture:
 
 import torch
 import torch.nn as nn
+import math
 
+def drop_path(x, drop_prob: float = 0., training: bool = False):
+    """Drop paths (Stochastic Depth) per sample."""
+    if drop_prob == 0. or not training:
+        return x
+    keep_prob = 1 - drop_prob
+    shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+    random_tensor = keep_prob + torch.rand(shape, dtype=x.dtype, device=x.device)
+    random_tensor.floor_()  # binarize
+    output = x.div(keep_prob) * random_tensor
+    return output
+
+class DropPath(nn.Module):
+    def __init__(self, drop_prob=None):
+        super(DropPath, self).__init__()
+        self.drop_prob = drop_prob
+
+    def forward(self, x):
+        return drop_path(x, self.drop_prob, self.training)
+
+class ECA3D(nn.Module):
+    """Efficient Channel Attention for 3D volumes.
+    Uses a 1D Convolution across the channel dimension to learn cross-channel 
+    weights without dimensionality reduction.
+    """
+    def __init__(self, channels, gamma=2, b=1):
+        super(ECA3D, self).__init__()
+        t = int(abs((math.log(channels, 2) + b) / gamma))
+        k_size = t if t % 2 else t + 1
+        self.avg_pool = nn.AdaptiveAvgPool3d(1)
+        self.conv = nn.Conv1d(1, 1, kernel_size=k_size, padding=(k_size - 1) // 2, bias=False)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x):
+        b, c, h, w, d = x.size()
+        y = self.avg_pool(x)       # [B, C, 1, 1, 1]
+        y = y.view(b, c).unsqueeze(1)  # [B, 1, C]
+        y = self.conv(y)           # [B, 1, C]
+        y = y.view(b, c, 1, 1, 1)  # [B, C, 1, 1, 1]
+        return x * self.sigmoid(y)
+
+class LKA(nn.Module):
+    """Large Kernel Attention for 3D volumes.
+    Uses 5x5 depthwise and 7x7 dilated depthwise convolutions to build huge
+    receptive fields without quadratic self-attention complexity.
+    """
+    def __init__(self, dim):
+        super().__init__()
+        self.conv0 = nn.Conv3d(dim, dim, 5, padding=2, groups=dim)
+        self.conv_spatial = nn.Conv3d(dim, dim, 7, stride=1, padding=9, groups=dim, dilation=3)
+        self.conv1 = nn.Conv3d(dim, dim, 1)
+
+    def forward(self, x):
+        u = x.clone()        
+        attn = self.conv0(x)
+        attn = self.conv_spatial(attn)
+        attn = self.conv1(attn)
+        return u * attn
 
 class DepthwiseSeparableFFN(nn.Module):
-    """Lightweight Feed-Forward Network using Depthwise Separable Conv3D.
-
-    Replaces the heavy dual-UnetResBlock (conv51 + conv52) with:
-      1. Depthwise Conv3d (spatial mixing, groups=channels)
-      2. Pointwise Conv3d (channel mixing, kernel=1)
-    Reduces FFN FLOPs by ~98% while retaining local inductive bias.
+    """Lightweight Feed-Forward Network using Large Kernel Attention (LKA).
+    Replaces standard depthwise with LKA to infinitely expand the receptive 
+    field for accurate boundary detection at zero param cost.
+    V4 Upgrade: Adds Mish activation and ECA (Efficient Channel Attention).
     """
-
     def __init__(self, channels: int, dropout_rate: float = 0.1) -> None:
-        """Initialize DepthwiseSeparableFFN.
-
-        Args:
-            channels: Number of input/output channels.
-            dropout_rate: Dropout probability for regularization.
-        """
         super().__init__()
-        self.depthwise_conv = nn.Conv3d(
-            channels, channels, kernel_size=3, padding=1, groups=channels
-        )
+        self.lka = LKA(channels)
         self.norm1 = nn.BatchNorm3d(channels)
-        self.activation = nn.GELU()
+        self.activation = nn.Mish(inplace=True)
+        self.eca = ECA3D(channels)
         self.pointwise_conv = nn.Conv3d(channels, channels, kernel_size=1)
         self.norm2 = nn.BatchNorm3d(channels)
         self.dropout = nn.Dropout3d(dropout_rate, inplace=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass through depthwise separable FFN.
-
-        Args:
-            x: Input tensor of shape (B, C, H, W, D).
-
-        Returns:
-            Output tensor of shape (B, C, H, W, D).
-        """
-        out = self.depthwise_conv(x)
+        out = self.lka(x)
         out = self.norm1(out)
         out = self.activation(out)
+        out = self.eca(out)
         out = self.pointwise_conv(out)
         out = self.norm2(out)
         out = self.dropout(out)
@@ -101,6 +142,7 @@ class TransformerBlock(nn.Module):
             spatial_attn_drop=dropout_rate,
         )
         self.ffn = DepthwiseSeparableFFN(hidden_size, dropout_rate=0.1)
+        self.drop_path = DropPath(0.1)
 
         self.pos_embed = None
         if pos_embed:
@@ -123,10 +165,10 @@ class TransformerBlock(nn.Module):
 
         if self.pos_embed is not None:
             x = x + self.pos_embed
-        attn = x + self.gamma * self.epa_block(self.norm(x))
+        attn = x + self.drop_path(self.gamma * self.epa_block(self.norm(x)))
 
         attn_skip = attn.reshape(B, H, W, D, C).permute(0, 4, 1, 2, 3)
-        x = attn_skip + self.ffn(attn_skip)
+        x = attn_skip + self.drop_path(self.ffn(attn_skip))
         return x
 
 

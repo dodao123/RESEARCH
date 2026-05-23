@@ -596,13 +596,29 @@ class NetworkTrainer_acdc(object):
             # check if the current epoch is the best one according to moving average of validation criterion. If so
             # then save 'best' model
             # Do not use this for validation. This is intended for test set prediction only.
-            self.print_to_log_file("current best_val_eval_criterion_MA is %.4f0" % self.best_val_eval_criterion_MA)
+            self.print_to_log_file("current best_val_eval_criterion_MA is %.5f" % self.best_val_eval_criterion_MA)
             self.print_to_log_file("current val_eval_criterion_MA is %.4f" % self.val_eval_criterion_MA)
 
             if self.val_eval_criterion_MA > self.best_val_eval_criterion_MA:
                 self.best_val_eval_criterion_MA = self.val_eval_criterion_MA
                 #self.print_to_log_file("saving best epoch checkpoint...")
-                if self.save_best_checkpoint: self.save_checkpoint(join(self.output_folder, "model_best.model"))
+                if self.save_best_checkpoint: 
+                    best_model_path = join(self.output_folder, "model_best.model")
+                    self.save_checkpoint(best_model_path)
+                    
+                    # AUTO SYNC TO GOOGLE DRIVE IF ON COLAB
+                    drive_root = '/content/drive/MyDrive'
+                    if os.path.exists(drive_root):
+                        import shutil
+                        drive_dir = join(drive_root, 'unetr_pp_v2_checkpoints')
+                        os.makedirs(drive_dir, exist_ok=True)
+                        try:
+                            shutil.copy(best_model_path, join(drive_dir, "model_best.model"))
+                            if os.path.exists(best_model_path + ".pkl"):
+                                shutil.copy(best_model_path + ".pkl", join(drive_dir, "model_best.model.pkl"))
+                            self.print_to_log_file(f"✅ Successfully auto-synced NEW BEST MODEL to Google Drive: {drive_dir}")
+                        except Exception as e:
+                            self.print_to_log_file(f"❌ Failed to sync to Drive: {e}")
 
             # Now see if the moving average of the train loss has improved. If yes then reset patience, else
             # increase patience

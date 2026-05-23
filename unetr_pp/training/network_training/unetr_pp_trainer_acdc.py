@@ -34,6 +34,7 @@ from torch.cuda.amp import autocast
 from unetr_pp.training.learning_rate.poly_lr import poly_lr
 from batchgenerators.utilities.file_and_folder_operations import *
 from unetr_pp.network_architecture.acdc.unetr_pp_acdc import UNETR_PP
+from unetr_pp.training.loss_functions.dice_loss import DC_CE_Boundary_loss
 from fvcore.nn import FlopCountAnalysis
 
 
@@ -115,7 +116,8 @@ class unetr_pp_trainer_acdc(Trainer_acdc):
                 weights = weights / weights.sum()
                 print(weights)
                 self.ds_loss_weights = weights
-                # now wrap the loss
+                # now wrap the loss (Using the new Boundary Loss from V3)
+                self.loss = DC_CE_Boundary_loss({'batch_dice': self.batch_dice, 'smooth': 1e-5, 'do_bg': False}, {})
                 self.loss = MultipleOutputLoss2(self.loss, self.ds_loss_weights)
                 ################# END ###################
 
@@ -161,23 +163,21 @@ class unetr_pp_trainer_acdc(Trainer_acdc):
         self.was_initialized = True
 
     def initialize_network(self):
-        """Initialize UNETR++ V2 with 4GB VRAM optimizations."""
-        # Enable cuDNN for training (memory-efficient Conv3d)
-        # Note: cuDNN is disabled only during inference in validate()
+        """Initialize UNETR++ V3 with H100 optimizations."""
         torch.backends.cudnn.enabled = True
         torch.backends.cudnn.benchmark = False
-        # Force FP16 mixed precision to halve VRAM usage
         self.fp16 = True
-        # Force batch_size=1 for 4GB VRAM
-        self.batch_size = 1
+        # Set batch_size=4 to utilize H100 VRAM and improve Normalization
+        self.batch_size = 4
 
         self.network = UNETR_PP(
             in_channels=self.input_channels,
             out_channels=self.num_classes,
-            feature_size=16,
+            feature_size=24,
+            hidden_size=384,
             num_heads=4,
             depths=[3, 3, 3, 3],
-            dims=[32, 64, 128, 256],
+            dims=[48, 96, 192, 384], # Perfectly scaled dimensions for ~76M params
             do_ds=True,
         )
 
